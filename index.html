@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BuildX Capped Cuts — How It Works</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0a0a0a; color: #e0e0e0; overflow: hidden; }
+  #container { width: 100vw; height: 100vh; display: block; }
+  #ui {
+    position: fixed; top: 16px; left: 16px; z-index: 10;
+    display: flex; flex-direction: column; gap: 8px;
+    background: rgba(0,0,0,0.75); padding: 16px; border-radius: 8px;
+    backdrop-filter: blur(8px); max-width: 340px;
+  }
+  #ui h1 { font-size: 16px; font-weight: 700; color: #fff; margin-bottom: 4px; }
+  #ui p { font-size: 12px; line-height: 1.5; color: #aaa; }
+  #ui .section { margin-top: 8px; }
+  #ui .section h2 { font-size: 13px; font-weight: 600; color: #ccc; margin-bottom: 4px; }
+  .btn {
+    padding: 6px 12px; border: 1px solid #444; background: #1a1a1a;
+    color: #ddd; border-radius: 4px; cursor: pointer; font-size: 12px;
+    transition: all 0.15s;
+  }
+  .btn:hover { background: #2a2a2a; border-color: #666; }
+  .btn.active { background: #1a4a2a; border-color: #2a8a4a; color: #4ade80; }
+  .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
+  #explanation {
+    position: fixed; bottom: 16px; left: 16px; right: 16px; z-index: 10;
+    background: rgba(0,0,0,0.8); padding: 14px 18px; border-radius: 8px;
+    backdrop-filter: blur(8px); font-size: 12px; line-height: 1.6; color: #bbb;
+    max-width: 800px;
+  }
+  #explanation strong { color: #4ade80; }
+  #explanation code { background: #222; padding: 1px 5px; border-radius: 3px; color: #e2e8f0; font-size: 11px; }
+  #debug-panel {
+    position: fixed; top: 16px; right: 16px; z-index: 10;
+    background: rgba(0,0,0,0.75); padding: 12px 16px; border-radius: 8px;
+    backdrop-filter: blur(8px); font-size: 11px; color: #888;
+  }
+</style>
+</head>
+<body>
+
+<div id="ui">
+  <h1>BuildX Capped Cuts</h1>
+  <p>Interactive demo of the CSG-based section cutting system used in BuildX.</p>
+
+  <div class="section">
+    <h2>Cut Planes</h2>
+    <div class="btn-row">
+      <button class="btn" id="btn-x">X Cut (Lengthwise)</button>
+      <button class="btn" id="btn-z">Z Cut (Widthwise)</button>
+      <button class="btn" id="btn-y">Y Cut (Floor)</button>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Presets</h2>
+    <div class="btn-row">
+      <button class="btn" id="btn-none">No Cut</button>
+      <button class="btn" id="btn-xz">X + Z</button>
+      <button class="btn" id="btn-all">All Three</button>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Visualisation</h2>
+    <div class="btn-row">
+      <button class="btn" id="btn-ghost">Show Clipping Box</button>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Cap Material</h2>
+    <div class="btn-row">
+      <button class="btn active" data-cap="#ffffff">White</button>
+      <button class="btn" data-cap="#ff4444">Red</button>
+      <button class="btn" data-cap="#44aaff">Blue</button>
+      <button class="btn" data-cap="#222222">Dark</button>
+      <button class="btn" data-cap="#ffcc00">Yellow</button>
+    </div>
+  </div>
+</div>
+
+<div id="explanation">
+  <strong>How it works:</strong> Each building element is a <code>Brush</code> (from three-bvh-csg). 
+  To create a "capped" section cut, we construct a large <code>BoxGeometry</code> covering the region we want to <em>remove</em>, 
+  then use <code>evaluator.evaluate(elementBrush, clippingBox, SUBTRACTION)</code>. 
+  Because CSG subtraction of a solid box from a solid element produces a <strong>closed, watertight mesh</strong>, 
+  the cut faces are automatically "capped" with white fill — no separate plane geometry needed. 
+  Multiple cut boxes (X, Z, Y) are combined via <code>ADDITION</code> before the subtraction pass.
+</div>
+
+<div id="debug-panel">
+  <div id="debug-info">Vertices: — | Faces: —</div>
+</div>
+
+<canvas id="container"></canvas>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.162.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.162.0/examples/jsm/",
+    "three-mesh-bvh": "https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.7.8/build/index.module.js",
+    "three-bvh-csg": "https://cdn.jsdelivr.net/npm/three-bvh-csg@0.0.16/build/index.module.js"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { Brush, Evaluator, SUBTRACTION, ADDITION } from 'three-bvh-csg';
+
+// ─── Scene setup ───
+const canvas = document.getElementById('container');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.2;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x111111);
+scene.fog = new THREE.Fog(0x111111, 30, 60);
+
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(12, 8, 12);
+
+const controls = new OrbitControls(camera, canvas);
+controls.target.set(0, 1.5, 0);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.update();
+
+// ─── Lighting ───
+const ambient = new THREE.AmbientLight(0xffffff, 0.4);
+scene.add(ambient);
+
+const dirLight = new THREE.DirectionalLight(0xffffff, 1.5);
+dirLight.position.set(8, 12, 6);
+dirLight.castShadow = true;
+dirLight.shadow.mapSize.set(2048, 2048);
+dirLight.shadow.camera.left = -12;
+dirLight.shadow.camera.right = 12;
+dirLight.shadow.camera.top = 12;
+dirLight.shadow.camera.bottom = -12;
+scene.add(dirLight);
+
+const fillLight = new THREE.DirectionalLight(0x88aaff, 0.3);
+fillLight.position.set(-4, 6, -8);
+scene.add(fillLight);
+
+// ─── Ground plane ───
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(40, 40),
+  new THREE.MeshStandardMaterial({ color: 0x1a1a1a, roughness: 0.9 })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// Grid
+const grid = new THREE.GridHelper(40, 40, 0x333333, 0x222222);
+scene.add(grid);
+
+// ─── Materials (mimicking BuildX building materials) ───
+const wallMat = new THREE.MeshStandardMaterial({ color: 0xd4c5a9, roughness: 0.7 });
+const floorMat = new THREE.MeshStandardMaterial({ color: 0x8b7355, roughness: 0.8 });
+const roofMat = new THREE.MeshStandardMaterial({ color: 0x4a4a4a, roughness: 0.5, metalness: 0.1 });
+const frameMat = new THREE.MeshStandardMaterial({ color: 0x6b5b4a, roughness: 0.6 });
+const glassMat = new THREE.MeshStandardMaterial({ color: 0x88ccee, roughness: 0.1, metalness: 0.3, transparent: true, opacity: 0.4 });
+const clippingMaterial = new THREE.MeshBasicMaterial({ color: 'white', side: THREE.DoubleSide });
+
+const PAD = 5;
+
+// ─── Build a simple house from element brushes (like BuildX ElementGroups) ───
+const evaluator = new Evaluator();
+
+class ElementGroup {
+  constructor(geometry, material, position, name) {
+    this.name = name;
+    this.fullBrush = new Brush(geometry, material);
+    this.fullBrush.position.copy(position);
+    this.fullBrush.updateMatrixWorld();
+    this.fullBrush.castShadow = true;
+    this.clippedBrush = null;
+  }
+
+  createClippedBrush(clippingBrush) {
+    if (this.clippedBrush) {
+      scene.remove(this.clippedBrush);
+    }
+    this.clippedBrush = new Brush();
+    evaluator.evaluate(this.fullBrush, clippingBrush, SUBTRACTION, this.clippedBrush);
+    this.clippedBrush.castShadow = true;
+    this.clippedBrush.receiveShadow = true;
+  }
+
+  showClipped() {
+    if (this.clippedBrush) {
+      scene.add(this.clippedBrush);
+      scene.remove(this.fullBrush);
+    }
+  }
+
+  showFull() {
+    scene.add(this.fullBrush);
+    if (this.clippedBrush) {
+      scene.remove(this.clippedBrush);
+    }
+  }
+}
+
+// House dimensions
+const W = 6; // width (x)
+const H = 3; // storey height
+const D = 4; // depth (z)
+const WALL_T = 0.15;
+const FLOOR_T = 0.12;
+const STOREYS = 2;
+
+const elements = [];
+
+function createHouseElements() {
+  // Per storey
+  for (let s = 0; s < STOREYS; s++) {
+    const baseY = s * H;
+
+    // Floor slab
+    elements.push(new ElementGroup(
+      new THREE.BoxGeometry(W, FLOOR_T, D),
+      floorMat,
+      new THREE.Vector3(0, baseY + FLOOR_T / 2, 0),
+      `floor-${s}`
+    ));
+
+    // Left wall
+    elements.push(new ElementGroup(
+      new THREE.BoxGeometry(WALL_T, H - FLOOR_T, D),
+      wallMat,
+      new THREE.Vector3(-W / 2 + WALL_T / 2, baseY + FLOOR_T + (H - FLOOR_T) / 2, 0),
+      `wall-left-${s}`
+    ));
+
+    // Right wall
+    elements.push(new ElementGroup(
+      new THREE.BoxGeometry(WALL_T, H - FLOOR_T, D),
+      wallMat,
+      new THREE.Vector3(W / 2 - WALL_T / 2, baseY + FLOOR_T + (H - FLOOR_T) / 2, 0),
+      `wall-right-${s}`
+    ));
+
+    // Back wall
+    elements.push(new ElementGroup(
+      new THREE.BoxGeometry(W - 2 * WALL_T, H - FLOOR_T, WALL_T),
+      wallMat,
+      new THREE.Vector3(0, baseY + FLOOR_T + (H - FLOOR_T) / 2, -D / 2 + WALL_T / 2),
+      `wall-back-${s}`
+    ));
+
+    // Front wall (with window hole — we'll just make it thinner/shorter to suggest opening)
+    // Left portion
+    elements.push(new ElementGroup(
+      new THREE.BoxGeometry((W - 2 * WALL_T) * 0.3, H - FLOOR_T, WALL_T),
+      wallMat,
+      new THREE.Vector3(-W / 2 + WALL_T + (W - 2 * WALL_T) * 0.15, baseY + FLOOR_T + (H - FLOOR_T) / 2, D / 2 - WALL_T / 2),
+      `wall-front-left-${s}`
+    ));
+    // Right portion
+    elements.push(new ElementGroup(
+      new THREE.BoxGeometry((W - 2 * WALL_T) * 0.3, H - FLOOR_T, WALL_T),
+      wallMat,
+      new THREE.Vector3(W / 2 - WALL_T - (W - 2 * WALL_T) * 0.15, baseY + FLOOR_T + (H - FLOOR_T) / 2, D / 2 - WALL_T / 2),
+      `wall-front-right-${s}`
+    ));
+    // Top lintel
+    elements.push(new ElementGroup(
+      new THREE.BoxGeometry((W - 2 * WALL_T) * 0.4, (H - FLOOR_T) * 0.25, WALL_T),
+      wallMat,
+      new THREE.Vector3(0, baseY + FLOOR_T + (H - FLOOR_T) * 0.875, D / 2 - WALL_T / 2),
+      `wall-front-lintel-${s}`
+    ));
+    // Bottom sill
+    elements.push(new ElementGroup(
+      new THREE.BoxGeometry((W - 2 * WALL_T) * 0.4, (H - FLOOR_T) * 0.25, WALL_T),
+      wallMat,
+      new THREE.Vector3(0, baseY + FLOOR_T + (H - FLOOR_T) * 0.125, D / 2 - WALL_T / 2),
+      `wall-front-sill-${s}`
+    ));
+
+    // Glass
+    elements.push(new ElementGroup(
+      new THREE.BoxGeometry((W - 2 * WALL_T) * 0.4, (H - FLOOR_T) * 0.5, 0.02),
+      glassMat,
+      new THREE.Vector3(0, baseY + FLOOR_T + (H - FLOOR_T) * 0.5, D / 2 - WALL_T / 2),
+      `glass-${s}`
+    ));
+
+    // Internal stud frame (cross member)
+    elements.push(new ElementGroup(
+      new THREE.BoxGeometry(0.08, H - FLOOR_T, D - 2 * WALL_T),
+      frameMat,
+      new THREE.Vector3(0, baseY + FLOOR_T + (H - FLOOR_T) / 2, 0),
+      `stud-${s}`
+    ));
+  }
+
+  // Roof slab
+  elements.push(new ElementGroup(
+    new THREE.BoxGeometry(W + 0.4, 0.15, D + 0.4),
+    roofMat,
+    new THREE.Vector3(0, STOREYS * H + 0.075, 0),
+    'roof'
+  ));
+
+  // Show all full brushes initially
+  elements.forEach(e => e.showFull());
+}
+
+createHouseElements();
+
+// ─── Clipping brush system (mirrors CutsManager) ───
+const halfSize = new THREE.Vector3(W / 2 + 0.2, (STOREYS * H + 0.15) / 2, D / 2 + 0.2);
+const centerY = halfSize.y;
+
+let ghostMesh = null;
+let showGhost = false;
+let wireframeMode = false;
+
+const state = { x: false, z: false, y: false };
+
+function createClippingBrushX() {
+  // Cut through mid-room air space (between stud at x=0 and right wall at x=W/2)
+  const CUT_X = (W / 2 - WALL_T) * 0.5; // ~1.4 — middle of the right room half
+  const width = halfSize.x * 2 + PAD;    // big enough to cover everything past the cut
+  const height = halfSize.y * 2 + PAD;
+  const depth = halfSize.z * 2 + PAD;
+  const brush = new Brush(new THREE.BoxGeometry(width, height, depth), clippingMaterial);
+  brush.position.set(width / 2 + CUT_X, centerY, 0);
+  brush.updateMatrixWorld();
+  return brush;
+}
+
+function createClippingBrushZ() {
+  const width = halfSize.x * 2 + PAD;
+  const height = halfSize.y * 2 + PAD;
+  const depth = halfSize.z + PAD;
+  const brush = new Brush(new THREE.BoxGeometry(width, height, depth), clippingMaterial);
+  brush.position.set(0, centerY, depth / 2);
+  brush.updateMatrixWorld();
+  return brush;
+}
+
+function createClippingBrushY() {
+  // Cut at mid-wall height of ground floor — through room air, not through a slab
+  // This is like a classic architectural plan-cut at ~1.5m
+  const CUT_Y = FLOOR_T + (H - FLOOR_T) * 0.5; // mid-height of first storey walls
+  const width = halfSize.x * 2 + PAD;
+  const height = halfSize.y * 2 + PAD;
+  const depth = 999;
+  const brush = new Brush(new THREE.BoxGeometry(width, height, depth), clippingMaterial);
+  brush.position.set(0, height / 2 + CUT_Y, 0);
+  brush.updateMatrixWorld();
+  return brush;
+}
+
+function buildCompositeBrush() {
+  let brush = null;
+
+  if (state.x) {
+    brush = createClippingBrushX();
+  }
+  if (state.z) {
+    const zBrush = createClippingBrushZ();
+    if (brush) {
+      brush = evaluator.evaluate(brush, zBrush, ADDITION);
+    } else {
+      brush = zBrush;
+    }
+  }
+  if (state.y) {
+    const yBrush = createClippingBrushY();
+    if (brush) {
+      brush = evaluator.evaluate(brush, yBrush, ADDITION);
+    } else {
+      brush = yBrush;
+    }
+  }
+
+  return brush;
+}
+
+function updateCuts() {
+  // Remove old ghost
+  if (ghostMesh) { scene.remove(ghostMesh); ghostMesh = null; }
+
+  const brush = buildCompositeBrush();
+
+  if (brush) {
+    // Create clipped versions of all elements
+    elements.forEach(e => {
+      e.createClippedBrush(brush);
+      e.showClipped();
+    });
+
+    // Ghost visualisation of the clipping volume
+    if (showGhost) {
+      ghostMesh = new THREE.Mesh(
+        brush.geometry.clone(),
+        new THREE.MeshBasicMaterial({ color: 0xff4444, wireframe: true, transparent: true, opacity: 0.4 })
+      );
+      ghostMesh.position.copy(brush.position);
+      ghostMesh.rotation.copy(brush.rotation);
+      scene.add(ghostMesh);
+    }
+  } else {
+    // No cuts — show full
+    elements.forEach(e => e.showFull());
+  }
+
+  updateDebugInfo();
+}
+
+function updateDebugInfo() {
+  let verts = 0, faces = 0;
+  elements.forEach(e => {
+    const b = (state.x || state.z || state.y) && e.clippedBrush ? e.clippedBrush : e.fullBrush;
+    if (b && b.geometry) {
+      const pos = b.geometry.getAttribute('position');
+      if (pos) {
+        verts += pos.count;
+        const idx = b.geometry.getIndex();
+        faces += idx ? idx.count / 3 : pos.count / 3;
+      }
+    }
+  });
+  document.getElementById('debug-info').textContent =
+    `Elements: ${elements.length} | Vertices: ${verts.toLocaleString()} | Faces: ${faces.toLocaleString()}`;
+}
+
+// ─── UI wiring ───
+function updateButtons() {
+  document.getElementById('btn-x').classList.toggle('active', state.x);
+  document.getElementById('btn-z').classList.toggle('active', state.z);
+  document.getElementById('btn-y').classList.toggle('active', state.y);
+  document.getElementById('btn-ghost').classList.toggle('active', showGhost);
+}
+
+document.getElementById('btn-x').onclick = () => { state.x = !state.x; updateCuts(); updateButtons(); };
+document.getElementById('btn-z').onclick = () => { state.z = !state.z; updateCuts(); updateButtons(); };
+document.getElementById('btn-y').onclick = () => { state.y = !state.y; updateCuts(); updateButtons(); };
+
+document.getElementById('btn-none').onclick = () => {
+  state.x = state.z = state.y = false; updateCuts(); updateButtons();
+};
+document.getElementById('btn-xz').onclick = () => {
+  state.x = true; state.z = true; state.y = false; updateCuts(); updateButtons();
+};
+document.getElementById('btn-all').onclick = () => {
+  state.x = state.z = state.y = true; updateCuts(); updateButtons();
+};
+
+document.getElementById('btn-ghost').onclick = () => {
+  showGhost = !showGhost; updateCuts(); updateButtons();
+};
+
+document.querySelectorAll('[data-cap]').forEach(btn => {
+  btn.onclick = () => {
+    const color = btn.dataset.cap;
+    clippingMaterial.color.set(color);
+    document.querySelectorAll('[data-cap]').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    // Re-run cuts so the new material takes effect
+    if (state.x || state.z || state.y) updateCuts();
+  };
+});
+
+// ─── Render loop ───
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+updateButtons();
+updateDebugInfo();
+</script>
+</body>
+</html>
